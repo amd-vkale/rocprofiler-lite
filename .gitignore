@@ -1,0 +1,37 @@
+# CMake build trees
+/build/
+build*/
+*/build/
+
+# CMake generated files (if ever configured in-source)
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+CTestTestfile.cmake
+Testing/
+Makefile
+
+# Compiled objects / libraries / binaries
+*.o
+*.so
+*.so.*
+*.a
+*.out
+
+# Editor / OS cruft
+*.swp
+*~
+.vscode/
+.idea/
+.DS_Store
+
+# Python
+__pycache__/
+*.pyc
+
+# Profiler output
+*.csv
+/bin/out/
+
+# Compiled test app (built from bin/simple_hip_hello.cpp)
+/bin/hello
