@@ -33,5 +33,5 @@ __pycache__/
 *.csv
 /bin/out/
 
-# Compiled test app (built from bin/simple_hip_hello.cpp)
+# Locally compiled HIP test apps dropped into bin/ (bring your own to profile)
 /bin/hello
