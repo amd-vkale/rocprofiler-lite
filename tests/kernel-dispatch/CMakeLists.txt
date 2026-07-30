@@ -46,7 +46,7 @@ set_tests_properties(
     kernel-dispatch
     PROPERTIES
         ENVIRONMENT
-        "LD_PRELOAD=${ROCPROFILER_REGISTER_BUILD}/lib/librocprofiler-register.so;ROCPROFILER_REGISTER_FORCE_LOAD=1;ROCPROFILER_REGISTER_LIBRARY=$<TARGET_FILE:rocprofiler-sdk-engine>;ROCP_TOOL_LIBRARIES=$<TARGET_FILE:tool-stub-kernel-dispatch>"
+        "LD_PRELOAD=${ROCPROFILER_REGISTER_LIBRARY};ROCPROFILER_REGISTER_FORCE_LOAD=1;ROCPROFILER_REGISTER_LIBRARY=$<TARGET_FILE:rocprofiler-sdk-engine>;ROCP_TOOL_LIBRARIES=$<TARGET_FILE:tool-stub-kernel-dispatch>"
         # op=2 is ROCPROFILER_KERNEL_DISPATCH_COMPLETE and ok=1 means a real
         # start<=end window came back from get_dispatch_time -> the full intercept
         # + completion-signal + timing path fired for a real GPU kernel.

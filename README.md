@@ -95,15 +95,26 @@ Selected with `--mode`; each writes one CSV into the output directory:
 
 ## Building
 
-You need a ROCm install plus checked-out **source and build trees** of
-`rocprofiler-sdk` and `rocprofiler-register` (the engine consumes the SDK public
-headers and the tests link the real register library). Point CMake at them:
+You need a ROCm install plus a checked-out **source and build tree** of
+`rocprofiler-sdk` (the engine consumes SDK public headers that are not shipped in
+the ROCm package). The real `rocprofiler-register` library the tests link comes
+straight from your ROCm install, so no separate checkout is needed for it.
+
+The SDK trees are **auto-detected** when `rocprofiler-sdk` is a sibling checkout
+(e.g. `<workarea>/rocm-systems/projects/rocprofiler-sdk` next to this repo), so a
+plain configure usually just works:
+
+```bash
+cmake -B build -DROCPROFILER_BUILD_TESTS=ON
+cmake --build build -j
+```
+
+If the SDK lives elsewhere, point CMake at it explicitly:
 
 ```bash
 cmake -B build \
   -DROCPROFILER_SDK_ROOT=/path/to/rocprofiler-sdk \
   -DROCPROFILER_SDK_BUILD=/path/to/rocprofiler-sdk/build-sdk \
-  -DROCPROFILER_REGISTER_ROOT=/path/to/rocprofiler-register \
   -DROCM_PATH=/opt/rocm \
   -DROCPROFILER_BUILD_TESTS=ON
 

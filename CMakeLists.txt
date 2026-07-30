@@ -4,31 +4,51 @@ project(rocprofiler-lite LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-# Point these at your rocprofiler-sdk source + build trees.
-# We consume the SDK headers directly and link librocprofiler-sdk.so by path,
-# deliberately avoiding the exported find_package target (whose build-tree
-# INTERFACE deps reference internal *-nolink stub libraries).
-set(ROCPROFILER_SDK_ROOT
-    "/dockerx/workarea/rocm-systems/projects/rocprofiler-sdk"
-    CACHE PATH "rocprofiler-sdk source tree")
-set(ROCPROFILER_SDK_BUILD
-    "${ROCPROFILER_SDK_ROOT}/build-sdk"
-    CACHE PATH "rocprofiler-sdk build tree")
-
 # ROCm install providing hsa/ and hsakmt/ headers that the SDK source headers
-# (agent.h and everything that includes it) pull in.
+# (agent.h and everything that includes it) pull in, plus the installed
+# rocprofiler-register library the tests link against.
 set(ROCM_PATH
     "/opt/rocm"
     CACHE PATH "ROCm installation prefix")
 
-# rocprofiler-register source + build trees. The light engine is discovered and
-# called by the real register library; the Step 1 handshake driver links it.
-set(ROCPROFILER_REGISTER_ROOT
-    "/dockerx/workarea/rocm-systems/projects/rocprofiler-register"
-    CACHE PATH "rocprofiler-register source tree")
-set(ROCPROFILER_REGISTER_BUILD
-    "${ROCPROFILER_REGISTER_ROOT}/build"
-    CACHE PATH "rocprofiler-register build tree")
+# rocprofiler-sdk source tree. We consume the SDK headers directly and link
+# librocprofiler-sdk.so by path, deliberately avoiding the exported find_package
+# target (whose build-tree INTERFACE deps reference internal *-nolink stubs).
+#
+# No hardcoded path: auto-detect a sibling checkout (the common layout is
+# <workarea>/light-profiler next to <workarea>/rocm-systems/projects/...), honor
+# an -DROCPROFILER_SDK_ROOT= / $ENV{ROCPROFILER_SDK_ROOT} override, and hard-fail
+# with guidance otherwise. dispatch_counting_service.h is our uniquely-required
+# header (absent from the installed ROCm), so anchor detection on it.
+find_path(
+    ROCPROFILER_SDK_ROOT
+    NAMES source/include/rocprofiler-sdk/dispatch_counting_service.h
+    HINTS $ENV{ROCPROFILER_SDK_ROOT}
+    PATHS ${CMAKE_CURRENT_SOURCE_DIR}/../rocm-systems/projects/rocprofiler-sdk
+          ${CMAKE_CURRENT_SOURCE_DIR}/../../rocm-systems/projects/rocprofiler-sdk
+    DOC "rocprofiler-sdk source tree")
+if(NOT ROCPROFILER_SDK_ROOT)
+    message(
+        FATAL_ERROR
+            "rocprofiler-sdk source tree not found. Pass -DROCPROFILER_SDK_ROOT=<path> "
+            "(the checkout containing source/include/rocprofiler-sdk/dispatch_counting_service.h).")
+endif()
+
+# rocprofiler-sdk build tree, for the generated version.h. Auto-detect the usual
+# build dir names under the source tree; honor -DROCPROFILER_SDK_BUILD= override.
+find_path(
+    ROCPROFILER_SDK_BUILD
+    NAMES source/include/rocprofiler-sdk/version.h
+    HINTS $ENV{ROCPROFILER_SDK_BUILD}
+    PATHS ${ROCPROFILER_SDK_ROOT}/build-sdk ${ROCPROFILER_SDK_ROOT}/build
+    NO_DEFAULT_PATH
+    DOC "rocprofiler-sdk build tree")
+if(NOT ROCPROFILER_SDK_BUILD)
+    message(
+        FATAL_ERROR
+            "rocprofiler-sdk build tree not found (generated version.h missing). "
+            "Build the SDK, or pass -DROCPROFILER_SDK_BUILD=<path>.")
+endif()
 
 option(ROCPROFILER_BUILD_TESTS "Build tests/drivers" OFF)
 
@@ -41,6 +61,23 @@ add_subdirectory(source/lib)
 
 if(ROCPROFILER_BUILD_TESTS)
     enable_testing()
+
+    # The light engine is discovered and called by the REAL register library. The
+    # handshake drivers link it and the GPU tests LD_PRELOAD it. Use the copy
+    # installed with ROCm instead of a hardcoded build-tree path; its headers live
+    # under ${ROCM_PATH}/include/rocprofiler-register.
+    find_library(
+        ROCPROFILER_REGISTER_LIBRARY
+        NAMES rocprofiler-register
+        PATHS ${ROCM_PATH}/lib ${ROCM_PATH}/lib64
+        DOC "rocprofiler-register shared library")
+    if(NOT ROCPROFILER_REGISTER_LIBRARY)
+        message(
+            FATAL_ERROR
+                "librocprofiler-register not found under ${ROCM_PATH}. Install "
+                "rocprofiler-register or pass -DROCPROFILER_REGISTER_LIBRARY=<path>.")
+    endif()
+
     # register-handshake must come first: configure-handshake reuses its driver
     # target (register-handshake-driver) as the CTest command.
     add_subdirectory(tests/register-handshake)

@@ -64,7 +64,7 @@ set_tests_properties(
     counter-collection
     PROPERTIES
         ENVIRONMENT
-        "LD_PRELOAD=${ROCPROFILER_REGISTER_BUILD}/lib/librocprofiler-register.so;ROCPROFILER_REGISTER_FORCE_LOAD=1;ROCPROFILER_REGISTER_LIBRARY=$<TARGET_FILE:rocprofiler-sdk-engine>;ROCP_TOOL_LIBRARIES=$<TARGET_FILE:tool-stub-counter-gpu>"
+        "LD_PRELOAD=${ROCPROFILER_REGISTER_LIBRARY};ROCPROFILER_REGISTER_FORCE_LOAD=1;ROCPROFILER_REGISTER_LIBRARY=$<TARGET_FILE:rocprofiler-sdk-engine>;ROCP_TOOL_LIBRARIES=$<TARGET_FILE:tool-stub-counter-gpu>"
         # Printed by the TOOL STUB's buffer callback after the engine injected the
         # START/READ/STOP packets around the kernel, read the PMC back on STOP, and
         # emitted a DISPATCH_HEADER + VALUE record into the counter buffer that was

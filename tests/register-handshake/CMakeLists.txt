@@ -2,14 +2,11 @@
 # register -> engine handshake against our light librocprofiler-sdk.so.
 add_executable(register-handshake-driver driver.cpp)
 
-# real register headers: source tree (rocprofiler-register.h) + build tree
-# (generated version.h)
-target_include_directories(
-    register-handshake-driver SYSTEM
-    PRIVATE ${ROCPROFILER_REGISTER_ROOT}/source/include
-            ${ROCPROFILER_REGISTER_BUILD}/source/include)
+# real register headers, from the installed ROCm (rocprofiler-register.h +
+# generated version.h both ship under ${ROCM_PATH}/include).
+target_include_directories(register-handshake-driver SYSTEM
+                           PRIVATE ${ROCM_PATH}/include)
 
-# link the real register .so by full path
-target_link_libraries(
-    register-handshake-driver
-    PRIVATE ${ROCPROFILER_REGISTER_BUILD}/lib/librocprofiler-register.so)
+# link the installed register .so (resolved once in the top-level CMakeLists).
+target_link_libraries(register-handshake-driver
+                      PRIVATE ${ROCPROFILER_REGISTER_LIBRARY})

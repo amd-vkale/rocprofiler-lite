@@ -12,16 +12,11 @@ add_executable(hsa-trace-driver driver.cpp)
 # AMD_INTERNAL_BUILD is defined (see hsa_trace.cpp).
 target_compile_definitions(hsa-trace-driver PRIVATE AMD_INTERNAL_BUILD=1)
 
-# real register headers + ROCm headers (for the HSA api table).
-target_include_directories(
-    hsa-trace-driver SYSTEM
-    PRIVATE ${ROCPROFILER_REGISTER_ROOT}/source/include
-            ${ROCPROFILER_REGISTER_BUILD}/source/include
-            ${ROCM_PATH}/include)
+# register + ROCm headers (for the HSA api table), all from installed ROCm.
+target_include_directories(hsa-trace-driver SYSTEM PRIVATE ${ROCM_PATH}/include)
 
-# link the real register .so by full path.
-target_link_libraries(
-    hsa-trace-driver PRIVATE ${ROCPROFILER_REGISTER_BUILD}/lib/librocprofiler-register.so)
+# link the installed register .so (resolved once in the top-level CMakeLists).
+target_link_libraries(hsa-trace-driver PRIVATE ${ROCPROFILER_REGISTER_LIBRARY})
 
 # the HSA callback tool.
 add_library(tool-stub-hsa SHARED tool_stub_hsa.cpp)

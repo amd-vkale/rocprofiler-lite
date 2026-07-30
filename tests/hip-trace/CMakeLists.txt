@@ -11,16 +11,11 @@ add_executable(hip-trace-driver driver.cpp)
 # hip_api_trace.hpp pulls in hip/hip_runtime.h, which needs the platform macro.
 target_compile_definitions(hip-trace-driver PRIVATE __HIP_PLATFORM_AMD__)
 
-# real register headers + ROCm headers (for the HIP dispatch table).
-target_include_directories(
-    hip-trace-driver SYSTEM
-    PRIVATE ${ROCPROFILER_REGISTER_ROOT}/source/include
-            ${ROCPROFILER_REGISTER_BUILD}/source/include
-            ${ROCM_PATH}/include)
+# register + ROCm headers (for the HIP dispatch table), all from installed ROCm.
+target_include_directories(hip-trace-driver SYSTEM PRIVATE ${ROCM_PATH}/include)
 
-# link the real register .so by full path.
-target_link_libraries(
-    hip-trace-driver PRIVATE ${ROCPROFILER_REGISTER_BUILD}/lib/librocprofiler-register.so)
+# link the installed register .so (resolved once in the top-level CMakeLists).
+target_link_libraries(hip-trace-driver PRIVATE ${ROCPROFILER_REGISTER_LIBRARY})
 
 add_test(NAME hip-trace COMMAND hip-trace-driver)
 
