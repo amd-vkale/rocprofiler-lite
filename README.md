@@ -25,28 +25,58 @@ The real system is two cooperating shared libraries, and so is this one:
 The engine's output name is deliberately `librocprofiler-sdk.so` because that is
 the exact filename `rocprofiler-register` looks for when it loads an engine.
 
+## Architecture
+
+The traced process ends up holding all these libraries at once. Solid arrows are
+runtime calls; dashed arrows are `DT_NEEDED` links the loader resolves for free.
+
+```mermaid
+flowchart LR
+    app["HIP application"] -->|"kernel launches / API calls"| hip["libamdhip64.so"]
+    hip --> hsa["libhsa-runtime64.so"]
+    hip -. DT_NEEDED .-> reg["librocprofiler-register.so"]
+    hsa -. DT_NEEDED .-> reg
+    reg -->|"dlopen + set_api_table"| eng["librocprofiler-sdk.so<br/>(ENGINE)"]
+    eng -->|"dlopen + rocprofiler_configure"| tool["librocprofiler-lite.so<br/>(TOOL)"]
+    eng --> aql["libhsa-amd-aqlprofile64.so"]
+    tool -->|writes| out[("*.csv")]
+
+    classDef ours fill:#e8f5e9,stroke:#2e7d32,color:#1b5e20;
+    class eng,tool ours;
+```
+
+> [!NOTE]
+> The two green boxes are the code in this repo. The engine is named
+> `librocprofiler-sdk.so` on purpose — that is the exact filename
+> `rocprofiler-register` looks for when loading an engine.
+
 ## How it works at runtime
 
-```
-HIP/HSA runtime  ──DT_NEEDED──▶  librocprofiler-register.so   (auto-loaded)
-       │  runtime hands register its API table
-       ▼
-  register reads env:
-    ROCPROFILER_REGISTER_LIBRARY = <engine .so>
-    ROCP_TOOL_LIBRARIES          = <tool .so>
-       │  dlopen(engine, RTLD_GLOBAL); call rocprofiler_set_api_table
-       ▼
-  ENGINE (librocprofiler-sdk.so)
-    ├─ discovers the tool via rocprofiler_configure
-    ├─ runs tool_init  → tool creates a context + services + opens its CSV
-    ├─ swaps HIP/HSA dispatch-table slots to its own wrappers
-    ├─ intercepts kernel dispatches / API calls, emits records into buffers
-    └─ atexit → drives each tool's finalize → flush buffers → close CSV
-```
-
-Because the ROCm runtimes already link `librocprofiler-register.so`, nothing
-needs to be `LD_PRELOAD`ed — setting the two env vars is enough. The
+Because the ROCm runtimes already `DT_NEEDED`-link `librocprofiler-register.so`,
+nothing needs to be `LD_PRELOAD`ed — setting two env vars is enough, and the
 `bin/rocprofv3-lite` launcher does exactly that.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant RT as HIP/HSA runtime
+    participant REG as rocprofiler-register
+    participant ENG as engine (librocprofiler-sdk.so)
+    participant TOOL as tool (librocprofiler-lite.so)
+
+    RT->>REG: rocprofiler_register_library_api_table("hip"/"hsa", table)
+    Note over REG: reads ROCPROFILER_REGISTER_LIBRARY<br/>+ ROCP_TOOL_LIBRARIES
+    REG->>ENG: dlopen(RTLD_GLOBAL) + rocprofiler_set_api_table(name, tables)
+    activate ENG
+    ENG->>ENG: engine_initialize() — once via std::call_once
+    ENG->>TOOL: rocprofiler_configure() → returns init/fini pointers
+    ENG->>TOOL: tool_init(): create context, attach services, open CSV
+    ENG->>RT: swap HIP/HSA dispatch-table slots to wrappers
+    deactivate ENG
+    Note over RT,TOOL: application runs — wrappers emit records into buffers
+    RT-->>ENG: process exit
+    ENG->>TOOL: atexit → finalize(): flush buffers → close CSV
+```
 
 ## Modes
 
@@ -57,6 +87,11 @@ Selected with `--mode`; each writes one CSV into the output directory:
 | `hip-trace` | `hip_api_trace.csv` | HIP API calls (buffered tracing). |
 | `kernel-trace` | `kernel_trace.csv` | Kernel dispatches with hardware start/end timestamps. |
 | `counter-collection` | `counter_collection.csv` | PMC hardware counters per dispatch (via aqlprofile). |
+
+> [!TIP]
+> See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for sequence/state diagrams
+> of the context lifecycle, kernel-dispatch timing, counter collection, and the
+> buffer delivery model.
 
 ## Building
 
@@ -118,6 +153,7 @@ source/lib/            tool/client (librocprofiler-lite.so)
   engine/              engine (librocprofiler-sdk.so)
 bin/rocprofv3-lite     launcher
 tests/                 CTest drivers + tool stubs per feature
+docs/ARCHITECTURE.md   sequence/state diagrams (deep dive)
 ```
 
 ## Status / caveats
