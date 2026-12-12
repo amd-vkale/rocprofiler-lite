@@ -67,3 +67,18 @@ set_tests_properties(
         ENVIRONMENT "${_kernel_replay_env};ROCPROFILER_LITE_REPLAY_SKIP_RESTORE=1"
         PASS_REGULAR_EXPRESSION "result MISMATCH acc.0.=9.0 expected=3.0"
         SKIP_REGULAR_EXPRESSION "kernel-replay: no gpu")
+
+# The same app under the real tool (librocprofiler-lite.so, --mode kernel-replay)
+# instead of the stub: one pass per requested counter (default SQ_WAVES, then
+# GRBM_COUNT), written to kernel_replay.csv. The tool prints the row count once
+# the CSV is closed; the application-side check is the same as above.
+add_test(NAME kernel-replay-tool COMMAND kernel-replay-accumulate)
+
+set_tests_properties(
+    kernel-replay-tool
+    PROPERTIES
+        ENVIRONMENT
+        "LD_PRELOAD=${ROCPROFILER_REGISTER_LIBRARY};ROCPROFILER_REGISTER_FORCE_LOAD=1;ROCPROFILER_REGISTER_LIBRARY=$<TARGET_FILE:rocprofiler-sdk-engine>;ROCP_TOOL_LIBRARIES=$<TARGET_FILE:rocprofiler-lite>;ROCPROFILER_LITE_MODE=kernel-replay;ROCPROFILER_LITE_OUTPUT=${CMAKE_CURRENT_BINARY_DIR}/kernel-replay-tool-out"
+        PASS_REGULAR_EXPRESSION "kernel_replay.csv rows=[1-9]"
+        FAIL_REGULAR_EXPRESSION "result MISMATCH"
+        SKIP_REGULAR_EXPRESSION "kernel-replay: no gpu")
