@@ -21,6 +21,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <atomic>
+#include <mutex>
 #include <vector>
 
 namespace light_engine
@@ -29,6 +31,7 @@ namespace light_engine
 struct snapshot_block_t
 {
     void*                device_ptr = nullptr;
+    uint64_t             generation = 0;
     std::vector<uint8_t> bytes      = {};
 };
 
@@ -54,9 +57,17 @@ install_kernel_replay_wrappers(void* hsa_api_table);
 device_snapshot_t
 replay_snapshot();
 
-// Copy a snapshot back to the device. Blocks whose allocation was freed or
-// resized since the snapshot are skipped. Returns false if any copy failed, which
-// leaves device memory partially restored: the caller must treat that as fatal.
+// Serialize queue creation and submissions while replay is configured.
+std::mutex&
+replay_submission_mutex();
+
+// This teaching engine never retires queue contexts. More than one queue created
+// in the process makes replay ineligible, even if an earlier queue was destroyed.
+std::atomic<size_t>&
+replay_queue_count();
+
+// Validate the complete inventory before writing any saved bytes. Address reuse,
+// allocation changes, or a failed copy make restore fail; never silently skip.
 bool
 replay_restore(const device_snapshot_t& snapshot);
 }  // namespace light_engine

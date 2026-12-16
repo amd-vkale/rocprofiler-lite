@@ -112,4 +112,5 @@ if(ROCPROFILER_BUILD_TESTS)
     # kernel-replay (Step 9) is a REAL-GPU test with its own HIP app; it guards on
     # HIP and on a device being present the same way kernel-dispatch does.
     add_subdirectory(tests/kernel-replay)
+    add_subdirectory(tests/replay-memory)
 endif()

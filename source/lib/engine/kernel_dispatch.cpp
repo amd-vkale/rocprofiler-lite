@@ -72,12 +72,15 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace light_engine
@@ -330,21 +333,15 @@ on_counter_complete(hsa_signal_value_t /*value*/, void* arg)
 // Deliberate simplifications vs. the real SDK (all fine for a single-GPU demo):
 //   - only a submission of exactly one packet, a kernel dispatch, is replayed;
 //     anything else runs once (the real SDK has the same rule and warns once);
-//   - one process-wide mutex serializes replay windows. Dispatches that are not
-//     replayed do not take it, and other queues are not drained, so a second
-//     thread launching kernels concurrently is not protected (real: a per-agent
-//     reader/writer lock plus an agent-wide drain);
+//   - one process-wide mutex gates submissions and queue creation while replay
+//     is active. More than one queue ever created declines replay, rather than
+//     implementing the real SDK's per-agent isolation and sibling-queue drain;
 //   - replay_start_context / replay_stop_context are stubs that return
 //     NOT_IMPLEMENTED (real: per-pass context masks);
 //   - replayed dispatches get counter records only, not KERNEL_DISPATCH timing
 //     records.
 
-std::mutex&
-replay_mutex()
-{
-    static auto _mutex = std::mutex{};
-    return _mutex;
-}
+thread_local bool tl_replay_submission = false;
 
 uint8_t
 packet_type(const aql_packet_t& pkt)
@@ -392,9 +389,16 @@ make_barrier(hsa_signal_t completion_signal)
 void
 wait_for_signal(hsa_signal_t signal)
 {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{60};
     while(saved_hsa_signal_wait(
-              signal, HSA_SIGNAL_CONDITION_LT, 1, UINT64_MAX, HSA_WAIT_STATE_BLOCKED) != 0)
-    {}
+              signal, HSA_SIGNAL_CONDITION_LT, 1, 1000000, HSA_WAIT_STATE_ACTIVE) != 0)
+    {
+        if(std::chrono::steady_clock::now() >= deadline)
+        {
+            fprintf(stderr, "[engine] kernel-replay: GPU wait exceeded 60 seconds; aborting\n");
+            std::abort();
+        }
+    }
 }
 
 rocprofiler_status_t
@@ -417,6 +421,41 @@ call_replay_callback(const callback_service_t&                          svc,
     record.phase     = phase;
     record.payload   = &payload;
     svc.callback(record, &user_data, svc.callback_data);
+}
+
+template <typename Payload, typename = void>
+struct has_replay_options : std::false_type {};
+
+template <typename Payload>
+struct has_replay_options<Payload, std::void_t<decltype(std::declval<Payload>().replay_options)>>
+: std::true_type {};
+
+// Older experimental headers have no options field. With newer headers, expose
+// defaults during CONFIG enter but do not pretend to implement backing stores.
+template <typename Payload>
+bool
+call_replay_config_enter(const callback_service_t& svc, Payload& config,
+                         rocprofiler_user_data_t& user_data)
+{
+    const auto notify = [&]() {
+        call_replay_callback(svc, ROCPROFILER_KERNEL_REPLAY_CONFIG,
+                             ROCPROFILER_CALLBACK_PHASE_ENTER, config, user_data);
+    };
+    if constexpr(has_replay_options<Payload>::value)
+    {
+        using options_type = std::remove_pointer_t<decltype(config.replay_options)>;
+        auto options = options_type{};
+        options.size = sizeof(options);
+        config.replay_options = &options;
+        notify();
+        config.replay_options = nullptr;
+        return options.flags == 0;
+    }
+    else
+    {
+        notify();
+        return true;
+    }
 }
 
 // Submit one pass of the kernel and wait for it. If a dispatch-counting service is
@@ -523,11 +562,7 @@ replay_dispatch(const queue_ctx_t&                    qctx,
     auto config             = rocprofiler_callback_tracing_kernel_replay_data_t{};
     config.size             = sizeof(config);
     config.dispatch_info    = info;
-    call_replay_callback(kr_svc,
-                         ROCPROFILER_KERNEL_REPLAY_CONFIG,
-                         ROCPROFILER_CALLBACK_PHASE_ENTER,
-                         config,
-                         sequence_user_data);
+    const bool options_supported = call_replay_config_enter(kr_svc, config, sequence_user_data);
 
     const auto pass_count_cb = config.replay_pass_count;
     const auto continue_cb   = config.replay_continue;
@@ -560,9 +595,19 @@ replay_dispatch(const queue_ctx_t&                    qctx,
         close_config();
         return false;
     }
+    if(!options_supported)
+    {
+        fprintf(stderr, "[engine] kernel-replay: snapshot backing-store flags unsupported; running once\n");
+        close_config();
+        return false;
+    }
 
-    // One replay window at a time (see the simplifications above).
-    auto window = std::lock_guard<std::mutex>{replay_mutex()};
+    if(replay_queue_count() != 1)
+    {
+        fprintf(stderr, "[engine] kernel-replay: multiple queues created; running once\n");
+        close_config();
+        return false;
+    }
 
     // Drain: everything submitted to this queue before us must be finished before
     // we read device memory.
@@ -681,6 +726,28 @@ packet_writer(const void*                            pkts,
     // kernel replay.
     const auto* cc_svc       = find_active_dispatch_counting_service();
     const auto* kr_svc       = find_kernel_replay_service();
+    auto window = std::unique_lock<std::mutex>{replay_submission_mutex(), std::defer_lock};
+    if(kr_svc != nullptr)
+    {
+        if(tl_replay_submission)
+        {
+            fprintf(stderr, "[engine] kernel-replay: callback submitted nested GPU work; aborting\n");
+            std::abort();
+        }
+        window.lock();
+    }
+    struct submission_guard_t
+    {
+        bool enabled;
+        explicit submission_guard_t(bool value) : enabled{value}
+        {
+            if(enabled) tl_replay_submission = true;
+        }
+        ~submission_guard_t()
+        {
+            if(enabled) tl_replay_submission = false;
+        }
+    } submission_guard{kr_svc != nullptr};
     const bool  want_records = kernel_dispatch_wants_tracing();
     if((!want_records && cc_svc == nullptr && kr_svc == nullptr) ||
        saved_hsa_signal_create == nullptr)
@@ -904,6 +971,16 @@ hsa_queue_create_wrapper(hsa_agent_t        agent,
                          uint32_t      group_segment_size,
                          hsa_queue_t** queue)
 {
+    auto window = std::unique_lock<std::mutex>{replay_submission_mutex(), std::defer_lock};
+    if(find_kernel_replay_service() != nullptr)
+    {
+        if(tl_replay_submission)
+        {
+            fprintf(stderr, "[engine] kernel-replay: callback created a queue; aborting\n");
+            std::abort();
+        }
+        window.lock();
+    }
     // Fast path: if nobody wants kernel-dispatch records OR counters, hand back a
     // plain queue with zero interception overhead. Tools start their context in
     // tool_init, which runs before the app creates queues, so the gate is decided.
@@ -911,8 +988,11 @@ hsa_queue_create_wrapper(hsa_agent_t        agent,
         return saved_hsa_queue_create(
             agent, size, type, callback, cb_data, private_segment_size, group_segment_size, queue);
 
-    return create_intercept_queue(
+    auto status = create_intercept_queue(
         agent, size, type, callback, cb_data, private_segment_size, group_segment_size, queue);
+    if(status == HSA_STATUS_SUCCESS && queue != nullptr && *queue != nullptr)
+        ++replay_queue_count();
+    return status;
 }
 }  // namespace
 
@@ -934,7 +1014,8 @@ install_kernel_dispatch_wrappers(void* hsa_api_table)
     // ABI-forward-compat guard (minor_id carries sizeof(sub-table)): the highest
     // amd_ext field we touch is hsa_amd_queue_intercept_register_fn, so guarding on
     // it covers every earlier amd_ext slot too.
-    if(offsetof(AmdExtTable, hsa_amd_queue_intercept_register_fn) >= amd->version.minor_id)
+    if(offsetof(AmdExtTable, hsa_amd_queue_intercept_register_fn) +
+           sizeof(amd->hsa_amd_queue_intercept_register_fn) > amd->version.minor_id)
     {
         fprintf(stderr, "[engine] amd_ext table too small for queue-intercept; disabled\n");
         return;
@@ -947,7 +1028,8 @@ install_kernel_dispatch_wrappers(void* hsa_api_table)
 
     // Guard on the highest core field we touch (hsa_queue_create_fn is well past
     // hsa_signal_create_fn, so it dominates).
-    if(offsetof(CoreApiTable, hsa_queue_create_fn) >= core->version.minor_id)
+    if(offsetof(CoreApiTable, hsa_queue_create_fn) +
+           sizeof(core->hsa_queue_create_fn) > core->version.minor_id)
     {
         fprintf(stderr, "[engine] hsa core table too small for hsa_queue_create; disabled\n");
         return;

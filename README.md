@@ -196,8 +196,13 @@ docs/ARCHITECTURE.md   sequence/state diagrams (deep dive)
     (what `hipMalloc` returns) is saved and restored. Module-scope device
     variables, fine-grained, managed and host memory are not, so a kernel that
     writes to those sees values accumulated across passes;
-  - one replay at a time, and nothing stops another thread from launching kernels
-    during a replay, so use it with single-threaded launches;
+  - submissions and queue creation are serialized while replay is active.
+    Replay declines once more than one queue has been created (even if one was
+    destroyed), instead of implementing sibling-queue drains. Use one queue;
+  - tool callbacks must not launch GPU work or create queues recursively;
+    violations abort with a diagnostic instead of deadlocking;
+  - waits have a 60-second deadline and abort on expiry. Allocation identity is
+    checked before restore; a changed inventory aborts rather than skipping bytes;
   - every dispatch is replayed, including the small kernels HIP runs itself for
     `hipMemcpy`;
   - the snapshot copies every tracked allocation to host memory on every

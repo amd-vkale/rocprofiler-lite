@@ -163,6 +163,28 @@ Four things make this correct, and each is one small piece of code:
 There is no restore after the last pass: what that pass wrote is the result the
 application asked for.
 
+The lite engine now gates **all submissions and queue creation** while a replay
+service is active. It declines replay if more than one queue has ever been
+created; it does not claim the SDK's agent-wide drain or multi-stream support.
+Nested GPU submissions from tool callbacks abort with a diagnostic. GPU waits
+are bounded by a 60-second steady-clock deadline.
+
+Snapshot blocks carry an allocation generation, not just an address and size.
+Before any restore copy, the entire live inventory must match. Freeing and
+reallocating at the same address with the same size therefore cannot overwrite a
+new allocation, and a missing block is a failure rather than a silent skip.
+Concurrent allocation/free during replay is still outside the supported scope.
+
+These are intentionally small adaptations of the current upstream
+[isolation contract](https://github.com/ROCm/rocm-systems/blob/develop/projects/rocprofiler-sdk/source/docs/conceptual/kernel_replay/kernel_replay_concurrency_and_isolation.md),
+[snapshot contract](https://github.com/ROCm/rocm-systems/blob/develop/projects/rocprofiler-sdk/source/docs/conceptual/kernel_replay/kernel_replay_memory_snapshot.md),
+and the callback-reentrancy issue in
+[ROCm/rocm-systems#17725](https://github.com/ROCm/rocm-systems/pull/17725).
+The upstream per-agent locks, snapshot backing-store options, device-symbol
+discovery, and localized context masks are not ported into this teaching engine.
+CONFIG exposes default options, but any nonzero backing-store flags decline
+replay explicitly; host-vector storage is not advertised as pinned or device storage.
+
 > [!IMPORTANT]
 > Unlike `counter-collection`, a replay pass is **synchronous**: the engine waits
 > for the pass on the submitting thread and reads the counters there. It has to,

@@ -77,12 +77,18 @@ inventory_mutex()
     return *_mutex;
 }
 
-// device pointer -> allocation size. Ordered so snapshots walk memory in address
+// device pointer -> allocation size and lifetime. Ordered so snapshots walk memory in address
 // order, which makes the log and any diff of two snapshots easy to read.
-std::map<void*, size_t>&
+struct allocation_t
+{
+    size_t size;
+    uint64_t generation;
+};
+
+std::map<void*, allocation_t>&
 inventory()
 {
-    static auto* _inventory = new std::map<void*, size_t>{};
+    static auto* _inventory = new std::map<void*, allocation_t>{};
     return *_inventory;
 }
 
@@ -123,7 +129,8 @@ pool_allocate_wrapper(hsa_amd_memory_pool_t pool, size_t size, uint32_t flags, v
     if((flags & k_pool_executable_flag) != 0) return st;
 
     auto lk = std::lock_guard<std::mutex>{inventory_mutex()};
-    if(pool_is_trackable(pool)) inventory()[*ptr] = size;
+    static uint64_t generation = 0;
+    if(pool_is_trackable(pool)) inventory()[*ptr] = allocation_t{size, ++generation};
     return st;
 }
 
@@ -133,13 +140,13 @@ pool_free_wrapper(void* ptr)
     // Retire the entry BEFORE the memory is released: a snapshot must never read
     // an address the runtime has already handed back. If the free fails the
     // allocation is still live, so put the entry back.
-    auto retired_size = size_t{0};
+    auto retired = allocation_t{};
     auto was_tracked  = false;
     {
         auto lk = std::lock_guard<std::mutex>{inventory_mutex()};
         if(auto itr = inventory().find(ptr); itr != inventory().end())
         {
-            retired_size = itr->second;
+            retired = itr->second;
             was_tracked  = true;
             inventory().erase(itr);
         }
@@ -149,11 +156,25 @@ pool_free_wrapper(void* ptr)
     if(st != HSA_STATUS_SUCCESS && was_tracked)
     {
         auto lk          = std::lock_guard<std::mutex>{inventory_mutex()};
-        inventory()[ptr] = retired_size;
+        inventory()[ptr] = retired;
     }
     return st;
 }
 }  // namespace
+
+std::mutex&
+replay_submission_mutex()
+{
+    static auto* mutex = new std::mutex{};
+    return *mutex;
+}
+
+std::atomic<size_t>&
+replay_queue_count()
+{
+    static auto* count = new std::atomic<size_t>{0};
+    return *count;
+}
 
 void
 install_kernel_replay_wrappers(void* hsa_api_table)
@@ -173,8 +194,10 @@ install_kernel_replay_wrappers(void* hsa_api_table)
 
     // ABI-forward-compat guards: minor_id carries sizeof(sub-table). pool_free is
     // the highest amd_ext slot we touch here; hsa_memory_copy the only core one.
-    if(offsetof(AmdExtTable, hsa_amd_memory_pool_free_fn) >= amd->version.minor_id ||
-       offsetof(CoreApiTable, hsa_memory_copy_fn) >= core->version.minor_id)
+    if(offsetof(AmdExtTable, hsa_amd_memory_pool_free_fn) +
+           sizeof(amd->hsa_amd_memory_pool_free_fn) > amd->version.minor_id ||
+       offsetof(CoreApiTable, hsa_memory_copy_fn) +
+           sizeof(core->hsa_memory_copy_fn) > core->version.minor_id)
     {
         fprintf(stderr, "[engine] hsa tables too small for kernel replay; disabled\n");
         return;
@@ -196,16 +219,22 @@ device_snapshot_t
 replay_snapshot()
 {
     auto snapshot = device_snapshot_t{};
-    if(saved_memory_copy == nullptr) return snapshot;  // wrappers never installed
+    if(saved_memory_copy == nullptr)
+    {
+        fprintf(stderr, "[engine] kernel-replay: snapshot wrappers unavailable\n");
+        return snapshot;
+    }
 
     auto lk = std::lock_guard<std::mutex>{inventory_mutex()};
     try
     {
         snapshot.blocks.reserve(inventory().size());
-        for(const auto& [ptr, size] : inventory())
+        for(const auto& [ptr, allocation] : inventory())
         {
+            const auto size = allocation.size;
             auto block       = snapshot_block_t{};
             block.device_ptr = ptr;
+            block.generation = allocation.generation;
             block.bytes.resize(size);
             if(saved_memory_copy(block.bytes.data(), ptr, size) != HSA_STATUS_SUCCESS)
             {
@@ -229,16 +258,31 @@ replay_snapshot()
 bool
 replay_restore(const device_snapshot_t& snapshot)
 {
-    if(!snapshot.ok || saved_memory_copy == nullptr) return false;
+    if(!snapshot.ok || saved_memory_copy == nullptr)
+    {
+        fprintf(stderr, "[engine] kernel-replay: cannot restore incomplete snapshot\n");
+        return false;
+    }
 
     auto lk = std::lock_guard<std::mutex>{inventory_mutex()};
+    if(inventory().size() != snapshot.blocks.size())
+    {
+        fprintf(stderr, "[engine] kernel-replay: allocation inventory changed; restore refused\n");
+        return false;
+    }
     for(const auto& block : snapshot.blocks)
     {
-        // Skip anything freed or resized since the snapshot: writing to an address
-        // the runtime may have reused would corrupt whatever lives there now.
         auto itr = inventory().find(block.device_ptr);
-        if(itr == inventory().end() || itr->second != block.bytes.size()) continue;
-
+        if(itr == inventory().end() || itr->second.size != block.bytes.size() ||
+           itr->second.generation != block.generation)
+        {
+            fprintf(stderr, "[engine] kernel-replay: allocation changed at %p; restore refused\n",
+                    block.device_ptr);
+            return false;
+        }
+    }
+    for(const auto& block : snapshot.blocks)
+    {
         if(saved_memory_copy(block.device_ptr, block.bytes.data(), block.bytes.size()) !=
            HSA_STATUS_SUCCESS)
         {
