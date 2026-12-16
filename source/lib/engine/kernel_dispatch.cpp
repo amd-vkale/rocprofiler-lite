@@ -72,6 +72,7 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -103,6 +104,9 @@ decltype(AmdExtTable::hsa_amd_profiling_set_profiler_enabled_fn) saved_set_profi
     nullptr;
 decltype(AmdExtTable::hsa_amd_profiling_get_dispatch_time_fn) saved_get_dispatch_time = nullptr;
 decltype(AmdExtTable::hsa_amd_signal_async_handler_fn)        saved_async_handler     = nullptr;
+#if defined(HSA_AMD_EXT_API_TABLE_STEP_VERSION) && HSA_AMD_EXT_API_TABLE_STEP_VERSION >= 0x10
+decltype(AmdExtTable::hsa_amd_queue_create_fn) saved_amd_queue_create = nullptr;
+#endif
 
 // Monotonic per-process dispatch counter -> rocprofiler_kernel_dispatch_info_t.dispatch_id.
 std::atomic<uint64_t> g_dispatch_counter{0};
@@ -994,6 +998,77 @@ hsa_queue_create_wrapper(hsa_agent_t        agent,
         ++replay_queue_count();
     return status;
 }
+
+#if defined(HSA_AMD_EXT_API_TABLE_STEP_VERSION) && HSA_AMD_EXT_API_TABLE_STEP_VERSION >= 0x10
+// Modern HIP uses descriptors, not hsa_queue_create. Create the InterceptQueue
+// directly: creating and destroying a plain queue here can deadlock HIP teardown
+// (ROCm/rocm-systems#15991). Preserve per-descriptor partial success.
+hsa_status_t
+hsa_amd_queue_create_wrapper(hsa_agent_t agent, hsa_amd_queue_create_desc_t* descs,
+                             uint32_t count)
+{
+    if(!kernel_dispatch_needs_intercept() || saved_intercept_create == nullptr)
+        return saved_amd_queue_create(agent, descs, count);
+    if(descs == nullptr || count == 0) return HSA_STATUS_ERROR_INVALID_ARGUMENT;
+
+    auto window = std::unique_lock<std::mutex>{replay_submission_mutex(), std::defer_lock};
+    if(find_kernel_replay_service() != nullptr)
+    {
+        if(tl_replay_submission)
+        {
+            fprintf(stderr, "[engine] kernel-replay: callback created a queue; aborting\n");
+            std::abort();
+        }
+        window.lock();
+    }
+
+    auto first_error = HSA_STATUS_SUCCESS;
+    for(uint32_t i = 0; i < count; ++i)
+    {
+        auto& desc = descs[i];
+        desc.queue = nullptr;
+        auto status = HSA_STATUS_SUCCESS;
+        if(desc.engine_type != HSA_AMD_QUEUE_ENGINE_COMPUTE)
+        {
+            status = saved_amd_queue_create(agent, &desc, 1);
+        }
+        else
+        {
+            const auto zero = [](const auto& bytes) {
+                return std::all_of(std::begin(bytes), std::end(bytes),
+                                   [](auto value) { return value == 0; });
+            };
+            const auto& compute = desc.engine.compute;
+            const auto size = desc.queue_size_bytes;
+            constexpr auto supported_flags = HSA_AMD_QUEUE_CREATE_DEVICE_MEM_RING_BUF |
+                                             HSA_AMD_QUEUE_CREATE_DEVICE_MEM_QUEUE_DESCRIPTOR;
+            if(desc.version != HSA_AMD_QUEUE_CREATE_DESC_VERSION || size < 64 ||
+               (size & (size - 1)) != 0 || (desc.flags & ~supported_flags) != 0 ||
+               desc.traffic_class != 0 || !zero(desc.reserved_header) ||
+               !zero(desc.reserved) || !zero(compute.reserved))
+                status = HSA_STATUS_ERROR_INVALID_ARGUMENT;
+            else if(desc.priority != HSA_AMD_QUEUE_PRIORITY_NORMAL || compute.cu_mask_count != 0)
+            {
+                fprintf(stderr, "[engine] descriptor queue: priority/CU masks unsupported by lite\n");
+                status = HSA_STATUS_ERROR_INVALID_QUEUE_CREATION;
+            }
+            else
+            {
+                if(desc.flags != 0)
+                    fprintf(stderr, "[engine] descriptor queue: using system-memory intercept ring\n");
+                status = create_intercept_queue(agent, size / 64, compute.type,
+                                                desc.callback, desc.callback_data,
+                                                compute.private_segment_size, UINT32_MAX,
+                                                &desc.queue);
+                if(status == HSA_STATUS_SUCCESS) desc.flags = HSA_AMD_QUEUE_CREATE_SYSTEM_MEM;
+            }
+        }
+        if(desc.queue != nullptr) ++replay_queue_count();
+        if(first_error == HSA_STATUS_SUCCESS && status != HSA_STATUS_SUCCESS) first_error = status;
+    }
+    return first_error;
+}
+#endif
 }  // namespace
 
 void
@@ -1041,6 +1116,15 @@ install_kernel_dispatch_wrappers(void* hsa_api_table)
     saved_hsa_signal_wait     = core->hsa_signal_wait_scacquire_fn;
     saved_hsa_signal_destroy  = core->hsa_signal_destroy_fn;
     core->hsa_queue_create_fn = &hsa_queue_create_wrapper;
+#if defined(HSA_AMD_EXT_API_TABLE_STEP_VERSION) && HSA_AMD_EXT_API_TABLE_STEP_VERSION >= 0x10
+    if(offsetof(AmdExtTable, hsa_amd_queue_create_fn) +
+           sizeof(amd->hsa_amd_queue_create_fn) <= amd->version.minor_id &&
+       amd->hsa_amd_queue_create_fn != nullptr)
+    {
+        saved_amd_queue_create = amd->hsa_amd_queue_create_fn;
+        amd->hsa_amd_queue_create_fn = &hsa_amd_queue_create_wrapper;
+    }
+#endif
 
     fprintf(stderr,
             "[engine] installed hsa_queue_create wrapper (orig=%p) for kernel-dispatch tracing\n",

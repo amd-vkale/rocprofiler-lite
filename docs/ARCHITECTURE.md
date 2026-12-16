@@ -185,6 +185,16 @@ discovery, and localized context masks are not ported into this teaching engine.
 CONFIG exposes default options, but any nonzero backing-store flags decline
 replay explicitly; host-vector storage is not advertised as pinned or device storage.
 
+Recent HIP runtimes create queues through descriptor-based `hsa_amd_queue_create`.
+Lite intercepts that entry point when the HSA headers/table expose it, and creates
+compute InterceptQueues directly, without first creating and destroying a plain
+queue. This applies the relevant fix from
+[ROCm/rocm-systems#15991](https://github.com/ROCm/rocm-systems/pull/15991).
+Batch partial success is retained, invalid descriptors fail per entry, and
+non-compute descriptors go to the runtime unchanged. Device-memory ring requests
+explicitly fall back to system memory; non-default priority and CU masks are
+rejected rather than silently ignored.
+
 > [!IMPORTANT]
 > Unlike `counter-collection`, a replay pass is **synchronous**: the engine waits
 > for the pass on the submitting thread and reads the counters there. It has to,

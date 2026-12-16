@@ -1,4 +1,5 @@
-add_executable(replay-memory-test main.cpp ../../source/lib/engine/kernel_replay.cpp)
+add_executable(replay-memory-test main.cpp ../../source/lib/engine/kernel_replay.cpp
+                                          ../../source/lib/engine/kernel_dispatch.cpp)
 target_include_directories(replay-memory-test PRIVATE ../../source/lib/engine)
 target_include_directories(
     replay-memory-test SYSTEM PRIVATE

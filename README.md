@@ -192,6 +192,9 @@ docs/ARCHITECTURE.md   sequence/state diagrams (deep dive)
 - Counter instance ids are encoded as the raw counter handle for simplicity.
 - Kernel replay is a teaching subset of the SDK's (beta) feature:
   - only a submission of exactly one packet, a kernel dispatch, is replayed;
+  - both classic and descriptor-based compute queue creation are intercepted.
+    Descriptor device-memory rings fall back to system memory with a diagnostic;
+    non-default priorities and CU masks are explicitly unsupported;
   - only memory from `hsa_amd_memory_pool_allocate` in a coarse-grained GPU pool
     (what `hipMalloc` returns) is saved and restored. Module-scope device
     variables, fine-grained, managed and host memory are not, so a kernel that
