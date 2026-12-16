@@ -66,6 +66,18 @@ replay_submission_mutex();
 std::atomic<size_t>&
 replay_queue_count();
 
+bool&
+replay_submission_active();
+
+bool
+range_replay_active();
+
+void
+range_replay_note_dispatch();
+
+bool
+replay_inventory_matches(const device_snapshot_t& snapshot);
+
 // Validate the complete inventory before writing any saved bytes. Address reuse,
 // allocation changes, or a failed copy make restore fail; never silently skip.
 bool

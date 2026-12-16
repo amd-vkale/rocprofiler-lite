@@ -113,4 +113,5 @@ if(ROCPROFILER_BUILD_TESTS)
     # HIP and on a device being present the same way kernel-dispatch does.
     add_subdirectory(tests/kernel-replay)
     add_subdirectory(tests/replay-memory)
+    add_subdirectory(tests/range-replay)
 endif()

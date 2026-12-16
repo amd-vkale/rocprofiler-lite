@@ -88,6 +88,7 @@ Selected with `--mode`; each writes one CSV into the output directory:
 | `kernel-trace` | `kernel_trace.csv` | Kernel dispatches with hardware start/end timestamps. |
 | `counter-collection` | `counter_collection.csv` | PMC hardware counters per dispatch (via aqlprofile). |
 | `kernel-replay` | `kernel_replay.csv` | One counter per pass: each kernel is run once per requested counter, with device memory restored between passes. |
+| `range-replay` | `range_replay.csv` | Re-runs an explicitly annotated host body, restoring tracked device memory and registered host bytes between counter passes. |
 
 > [!TIP]
 > See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for sequence/state diagrams
@@ -138,7 +139,7 @@ cat ./out/counter_collection.csv
 
 ```
 usage: rocprofv3-lite [--mode MODE] [-o OUTPUT] <app> [args...]
-       MODE = hip-trace | kernel-trace | counter-collection | kernel-replay
+       MODE = hip-trace | kernel-trace | counter-collection | kernel-replay | range-replay
 ```
 
 Kernel replay collects more counters than one run of a kernel can hold by running
@@ -149,6 +150,40 @@ ROCPROFILER_LITE_COUNTERS=SQ_WAVES,GRBM_COUNT \
   ./bin/rocprofv3-lite --mode kernel-replay -o ./out ./your_hip_app
 cat ./out/kernel_replay.csv   # Agent_Id,Dispatch_Id,Replay_Pass,Counter_Name,Counter_Value
 ```
+
+Range replay is an **application API**, not an automatic start/stop capture.
+Move the phase into a body callback and provide a fence that finishes its GPU
+work. Include `rocprofiler-lite/range_replay.h` from `source/include`, and link
+the application to `rocprofiler-sdk-engine` (or its built shared library).
+`tests/range-replay/accumulate.cpp` is a complete HIP example with two dependent
+kernels and one registered host integer:
+
+```cpp
+// body(pass, &state) runs the whole phase; fence(&state) finishes all GPU work.
+rocprofiler_lite_host_region_t host = {&state.host, sizeof(state.host)};
+rocprofiler_lite_range_options_t range = {
+    42, 0, body, fence, &state, &host, 1
+};
+auto status = rocprofiler_lite_range_replay_host_run(&range);
+// Check status: snapshot or multi-queue decline runs once and returns an error.
+```
+
+With `passes=0`, the tool chooses one host execution per requested counter.
+Explicit nonzero pass counts are also supported; do not request more passes
+than counter configs if every pass needs counter output.
+
+```bash
+ROCPROFILER_LITE_COUNTERS=SQ_WAVES,GRBM_COUNT,SQ_WAVES \
+  ./bin/rocprofv3-lite --mode range-replay -o ./out ./range_app
+cat ./out/range_replay.csv
+# Range_Id,Range_Dispatch,Agent_Id,Dispatch_Id,Replay_Pass,Counter_Name,Counter_Value
+```
+
+Each host execution makes fresh kernel launches and completion signals. Kernel
+replay is suppressed inside the range, and counters are collected only inside
+the body/final fence. `Range_Dispatch` is a 1-based ordinal within each pass;
+global `Dispatch_Id` values remain distinct. Use a unique range id per invocation
+when comparing multiple ranges.
 
 Bring your own HIP app to profile (any executable that launches a kernel works),
 or use the test app built under `tests/kernel-dispatch/` when tests are enabled.
@@ -170,6 +205,13 @@ The kernel-replay tests run a kernel that modifies its own input
 `kernel-replay-no-restore-control` turns the restore off and passes only if the
 answer then comes out wrong, which shows the first test can fail.
 
+`replay-memory` additionally exercises host-body replay without a GPU: two
+dependent operations and registered host state start identically on each pass,
+the final pass's result remains, and failures/nesting stop explicitly.
+`range-replay-tool` checks the real HIP result **and** the exact six-row CSV:
+three passes of two dispatches, distinct dispatch ids, correct counter labels,
+and equal repeated `SQ_WAVES`. It needs working HSA registration and PMC support.
+
 ```bash
 cd build && ctest --output-on-failure
 ```
@@ -190,6 +232,9 @@ docs/ARCHITECTURE.md   sequence/state diagrams (deep dive)
 - Completion signals for profiled dispatches are intentionally leaked (a real
   recycled signal pool is the correct fix; noted inline).
 - Counter instance ids are encoded as the raw counter handle for simplicity.
+- PMC event selections come from the gfx9 catalog. Other GPU architectures are
+  not validated by this demo; zero-valued records do not prove hardware counting
+  worked, and the replay tests deliberately require positive `SQ_WAVES`.
 - Kernel replay is a teaching subset of the SDK's (beta) feature:
   - only a submission of exactly one packet, a kernel dispatch, is replayed;
   - both classic and descriptor-based compute queue creation are intercepted.
@@ -212,3 +257,22 @@ docs/ARCHITECTURE.md   sequence/state diagrams (deep dive)
     dispatch, which is slow for large allocations.
 - Educational code — read the inline comments for the exact real-SDK
   `file:line` each shortcut corresponds to.
+
+Range replay has the same tracked-memory restrictions, plus:
+
+- One submission thread and at most one queue ever created. Pre-create/warm up
+  the queue before entering a range. No new allocations, frees, graph launches,
+  MPI, peer writes, managed/untracked memory, or overlapping host/device writers.
+- Only explicitly registered host bytes are rewound. Files, I/O, process state,
+  and unregistered host side effects happen once per body call.
+- The application fence must complete all GPU work before it returns success.
+  Its wait policy is application-owned; this engine cannot interrupt a hung
+  callback. The fence must not depend on future submissions from other threads,
+  because the range holds the submission gate.
+- Snapshot or pre-existing multi-queue decline executes the body once and
+  returns a non-success status. A body/fence failure or an in-body allocation/
+  queue change stops without another pass. A failed restore aborts; C++ body
+  exceptions propagate without restoring and release the range gate.
+- This is a lite-specific API, not the SDK experimental range ABI. No packet
+  re-submission, `setjmp`/`longjmp`, context masks, MPI lockstep, or automatic
+  ROCTx range discovery.

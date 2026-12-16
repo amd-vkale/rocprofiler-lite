@@ -176,6 +176,13 @@ replay_queue_count()
     return *count;
 }
 
+bool&
+replay_submission_active()
+{
+    static thread_local bool active = false;
+    return active;
+}
+
 void
 install_kernel_replay_wrappers(void* hsa_api_table)
 {
@@ -255,8 +262,10 @@ replay_snapshot()
     return snapshot;
 }
 
+namespace
+{
 bool
-replay_restore(const device_snapshot_t& snapshot)
+inventory_matches(const device_snapshot_t& snapshot)
 {
     if(!snapshot.ok || saved_memory_copy == nullptr)
     {
@@ -264,7 +273,6 @@ replay_restore(const device_snapshot_t& snapshot)
         return false;
     }
 
-    auto lk = std::lock_guard<std::mutex>{inventory_mutex()};
     if(inventory().size() != snapshot.blocks.size())
     {
         fprintf(stderr, "[engine] kernel-replay: allocation inventory changed; restore refused\n");
@@ -281,6 +289,22 @@ replay_restore(const device_snapshot_t& snapshot)
             return false;
         }
     }
+    return true;
+}
+}  // namespace
+
+bool
+replay_inventory_matches(const device_snapshot_t& snapshot)
+{
+    auto lk = std::lock_guard<std::mutex>{inventory_mutex()};
+    return inventory_matches(snapshot);
+}
+
+bool
+replay_restore(const device_snapshot_t& snapshot)
+{
+    auto lk = std::lock_guard<std::mutex>{inventory_mutex()};
+    if(!inventory_matches(snapshot)) return false;
     for(const auto& block : snapshot.blocks)
     {
         if(saved_memory_copy(block.device_ptr, block.bytes.data(), block.bytes.size()) !=
