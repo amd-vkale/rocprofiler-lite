@@ -9,6 +9,7 @@ each note points at the file that implements the step.
 - [Kernel-dispatch timing (`kernel-trace`)](#kernel-dispatch-timing-kernel-trace)
 - [Counter collection (`counter-collection`)](#counter-collection-counter-collection)
 - [Kernel replay (`kernel-replay`)](#kernel-replay-kernel-replay)
+- [Host range replay (`range-replay`)](#host-range-replay-range-replay)
 - [Buffer delivery model](#buffer-delivery-model)
 
 ---
@@ -217,6 +218,55 @@ tool side in `source/lib/kernel_replay.cpp`. Real SDK counterparts:
 `source/lib/rocprofiler-sdk/hsa/queue.cpp` (the replay window) and
 `source/lib/rocprofiler-sdk/kernel_replay/`. Public API:
 `rocprofiler-sdk/experimental/kernel_replay.h`.
+
+---
+
+## Host range replay (`range-replay`)
+
+Range replay repeats **the application's own host body**, including all dependent
+kernels and synchronization, rather than replaying individual packets. This is
+the small callback-form counterpart of
+[ROCm/rocm-systems#15373](https://github.com/ROCm/rocm-systems/pull/15373);
+[ROCm/rocm-systems#17486](https://github.com/ROCm/rocm-systems/pull/17486)
+explains why the host path does not re-submit captured AQL packets. Neither
+proposal is assumed to be merged into the SDK headers consumed by this project.
+The lite-specific C header lives in `source/include/rocprofiler-lite/range_replay.h`.
+
+`rocprofiler_lite_range_replay_host_run` takes the common submission gate, calls
+the application's fence, and snapshots the allocation inventory and explicitly
+registered host regions. For each pass it calls the body, then the fence. If
+another pass follows, it validates allocation identities, restores device
+memory and the registered host bytes, and calls the body again. The last pass
+is not restored. Normal C++ return/exception unwinding is preserved; there are
+no nonlocal jumps or skipped destructors.
+
+The submitting thread owns a scoped range state. Its packet submissions bypass
+re-acquiring the gate, disable nested kernel replay, and increment the range's
+dispatch ordinal. Other submitting threads cannot enter during the range.
+The tool chooses config `current_pass`, stores `(range id, ordinal, pass)` for
+each unique global dispatch id at config selection, and uses that metadata when
+buffered values arrive later. It does **not** infer host pass numbers by counting
+headers: each host re-execution creates new dispatch ids.
+
+One counter per host pass is still **dispatch counting**, not an aggregate
+range-wide hardware counter session. `range_replay.csv` contains
+`Range_Id,Range_Dispatch,Agent_Id,Dispatch_Id,Replay_Pass,Counter_Name,Counter_Value`.
+Only dispatches in the body and its final fence are collected; setup and work
+outside the annotation run once without counter injection in this mode.
+
+The scope is deliberately explicit: one thread, one queue, stable tracked
+coarse-grained allocations, and registered host bytes. The application owns
+the fence and its timeout policy. Graphs, MPI, new allocations/frees, untracked
+device state, and unregistered external/host side effects are unsupported; the
+engine does not claim to detect every such use. Missing snapshots or an already
+multi-queue process run one body and return a decline status. In-body inventory
+or queue changes, body errors, and fence errors stop at that pass and return a
+non-success status. Restore failure aborts instead of handing back partially
+restored data. Nested ranges are rejected without executing their body.
+
+`tests/replay-memory` tests the actual range and snapshot implementation against
+a fake HSA memory table. `tests/range-replay` supplies the real HIP application
+and validates both its single-range result and the exact CSV pass/ordinal shape.
 
 ---
 

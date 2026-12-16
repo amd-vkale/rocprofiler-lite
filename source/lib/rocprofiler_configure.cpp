@@ -21,6 +21,7 @@ parse_mode(const char* s)
     if(str == "kernel-trace") return mode_t::kernel_trace;
     if(str == "counter-collection") return mode_t::counter_collection;
     if(str == "kernel-replay") return mode_t::kernel_replay;
+    if(str == "range-replay") return mode_t::range_replay;
     return mode_t::none;  // unrecognized
 }
 
@@ -86,7 +87,8 @@ rocprofiler_configure(uint32_t                 version,
 
     // kernel-replay: one pass per requested counter, so default to both counters
     // the engine offers; a single counter would need no replay at all.
-    if(data->mode == rocprofiler_lite::mode_t::kernel_replay)
+    if(data->mode == rocprofiler_lite::mode_t::kernel_replay ||
+       data->mode == rocprofiler_lite::mode_t::range_replay)
         data->counters =
             parse_counters(getenv("ROCPROFILER_LITE_COUNTERS"), "SQ_WAVES,GRBM_COUNT");
 

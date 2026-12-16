@@ -21,6 +21,7 @@ enum class mode_t
     kernel_trace,
     counter_collection,
     kernel_replay,
+    range_replay,
 };
 
 // The single blob of tool state. Heap-allocated in rocprofiler_configure,
@@ -51,6 +52,8 @@ struct tool_data_t
     std::vector<rocprofiler_counter_config_id_t> replay_configs = {};
     // dispatch id -> DISPATCH_HEADER records seen so far (== passes delivered)
     std::unordered_map<uint64_t, uint64_t> replay_headers_seen = {};
+    // dispatch id -> (range id, 1-based dispatch ordinal, actual host pass)
+    std::unordered_map<uint64_t, std::tuple<uint64_t, uint64_t, uint64_t>> range_dispatches = {};
     // (agent, dispatch id, pass, counter name) -> value summed over instances
     std::map<std::tuple<uint64_t, uint64_t, uint64_t, std::string>, double> replay_values = {};
     std::mutex                    mutex       = {};

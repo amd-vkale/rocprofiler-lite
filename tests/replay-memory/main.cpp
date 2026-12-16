@@ -4,6 +4,7 @@
 #include "counter_pmc.hpp"
 #include "counters.hpp"
 #include "buffer.hpp"
+#include <rocprofiler-lite/range_replay.h>
 
 #define AMD_INTERNAL_BUILD 1
 #include <hsa/hsa_api_trace.h>
@@ -12,6 +13,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <stdexcept>
 
 namespace
 {
@@ -129,6 +131,141 @@ void test_descriptor_queues(HsaApiTable& root, AmdExtTable& amd)
     puts("descriptor-queues: passed");
 }
 #endif
+struct range_test_t
+{
+    int host_value = 0;
+    int calls = 0;
+    int fences = 0;
+    int fail_fence = 0;
+    int fail_body = 0;
+    bool change_allocation = false;
+    bool change_queue = false;
+    bool throw_body = false;
+    bool nested = false;
+    AmdExtTable* amd = nullptr;
+};
+
+int fence(void* data)
+{
+    auto& state = *static_cast<range_test_t*>(data);
+    return ++state.fences == state.fail_fence ? 1 : 0;
+}
+
+int body(uint64_t pass, void* data)
+{
+    auto& state = *static_cast<range_test_t*>(data);
+    ++state.calls;
+    check(memory[0] == 7 && state.host_value == 0);
+    // Two dependent operations must replay as a range, not independently.
+    ++memory[0];
+    memory[0] *= 2;
+    ++state.host_value;
+    light_engine::range_replay_note_dispatch();
+    uint64_t id = 0, seen_pass = 0, ordinal = 0;
+    check(rocprofiler_lite_range_replay_current(&id, &seen_pass, &ordinal) == 1);
+    check(id == 42 && seen_pass == pass && ordinal == 1);
+    light_engine::range_replay_note_dispatch();
+    check(rocprofiler_lite_range_replay_current(&id, &seen_pass, &ordinal) == 1 && ordinal == 2);
+    if(state.nested)
+    {
+        auto nested = rocprofiler_lite_range_options_t{42, 1, &body, &fence, &state, nullptr, 0};
+        check(rocprofiler_lite_range_replay_host_run(&nested) == ROCPROFILER_LITE_RANGE_NESTED);
+    }
+    if(state.change_allocation)
+        check(state.amd->hsa_amd_memory_pool_free_fn(memory) == HSA_STATUS_SUCCESS);
+    if(state.change_queue) ++light_engine::replay_queue_count();
+    if(state.throw_body) throw std::runtime_error{"body failed"};
+    return state.calls == state.fail_body ? 1 : 0;
+}
+
+void test_ranges(AmdExtTable& amd)
+{
+    light_engine::replay_queue_count() = 1;
+    auto state = range_test_t{};
+    auto region = rocprofiler_lite_host_region_t{&state.host_value, sizeof(state.host_value)};
+    auto options = rocprofiler_lite_range_options_t{42, 3, &body, &fence, &state, &region, 1};
+    const auto reset = [&]() {
+        state = {};
+        state.amd = &amd;
+        memory[0] = 7;
+        fail_copy = false;
+    };
+    reset();
+    state.change_queue = true;
+    check(rocprofiler_lite_range_replay_host_run(&options) == ROCPROFILER_LITE_RANGE_MULTIPLE_QUEUES);
+    check(state.calls == 1 && memory[0] == 16);
+    light_engine::replay_queue_count() = 1;
+    reset();
+    state.nested = true;
+    check(rocprofiler_lite_range_replay_host_run(&options) == ROCPROFILER_LITE_RANGE_SUCCESS);
+    check(state.calls == 3 && state.fences == 4 && memory[0] == 16 && state.host_value == 1);
+
+    reset();
+    options.passes = 0;
+    rocprofiler_lite_range_replay_set_pass_count(2);
+    check(rocprofiler_lite_range_replay_host_run(&options) == ROCPROFILER_LITE_RANGE_SUCCESS);
+    check(state.calls == 2 && memory[0] == 16 && state.host_value == 1);
+    options.passes = 3;
+
+    reset();
+    state.fail_fence = 1;
+    check(rocprofiler_lite_range_replay_host_run(&options) == ROCPROFILER_LITE_RANGE_FENCE_FAILED);
+    check(state.calls == 0);
+    light_engine::replay_submission_active() = true;
+    check(rocprofiler_lite_range_replay_host_run(&options) == ROCPROFILER_LITE_RANGE_NESTED);
+    light_engine::replay_submission_active() = false;
+    reset();
+    state.fail_fence = 2;
+    check(rocprofiler_lite_range_replay_host_run(&options) == ROCPROFILER_LITE_RANGE_FENCE_FAILED);
+    check(state.calls == 1 && memory[0] == 16);
+    reset();
+    state.fail_body = 1;
+    check(rocprofiler_lite_range_replay_host_run(&options) == ROCPROFILER_LITE_RANGE_BODY_FAILED);
+    check(state.calls == 1 && state.fences == 2 && memory[0] == 16);
+
+    reset();
+    fail_copy = true;
+    check(rocprofiler_lite_range_replay_host_run(&options) == ROCPROFILER_LITE_RANGE_SNAPSHOT_FAILED);
+    check(state.calls == 1 && memory[0] == 16);
+    reset();
+    light_engine::replay_queue_count() = 2;
+    check(rocprofiler_lite_range_replay_host_run(&options) == ROCPROFILER_LITE_RANGE_MULTIPLE_QUEUES);
+    check(state.calls == 1 && memory[0] == 16);
+    light_engine::replay_queue_count() = 1;
+
+    reset();
+    state.throw_body = true;
+    bool caught = false;
+    try { rocprofiler_lite_range_replay_host_run(&options); }
+    catch(const std::runtime_error&) { caught = true; }
+    check(caught && !light_engine::range_replay_active() && memory[0] == 16);
+    reset();
+    options.passes = 1;
+    check(rocprofiler_lite_range_replay_host_run(&options) == ROCPROFILER_LITE_RANGE_SUCCESS);
+    check(state.calls == 1 && state.fences == 2);
+    options.passes = 3;
+
+    reset();
+    state.change_allocation = true;
+    check(rocprofiler_lite_range_replay_host_run(&options) == ROCPROFILER_LITE_RANGE_ALLOCATION_CHANGED);
+    check(state.calls == 1 && memory[0] == 16);
+    void* ptr = nullptr;
+    check(amd.hsa_amd_memory_pool_allocate_fn(hsa_amd_memory_pool_t{1}, sizeof(memory), 0, &ptr) ==
+          HSA_STATUS_SUCCESS);
+
+    reset();
+    auto invalid = options;
+    invalid.body = nullptr;
+    check(rocprofiler_lite_range_replay_host_run(&invalid) == ROCPROFILER_LITE_RANGE_INVALID_ARGUMENT);
+    auto overlapping = std::vector<rocprofiler_lite_host_region_t>{region, region};
+    invalid = options;
+    invalid.host_regions = overlapping.data();
+    invalid.host_region_count = overlapping.size();
+    check(rocprofiler_lite_range_replay_host_run(&invalid) == ROCPROFILER_LITE_RANGE_INVALID_ARGUMENT);
+    check(state.calls == 0);
+    check(!light_engine::range_replay_active());
+    puts("range-replay: passed");
+}
 }  // namespace
 
 namespace light_engine
@@ -200,5 +337,7 @@ int main()
 #if defined(HSA_AMD_EXT_API_TABLE_STEP_VERSION) && HSA_AMD_EXT_API_TABLE_STEP_VERSION >= 0x10
     test_descriptor_queues(root, amd);
 #endif
+    fail_copy = false;
+    test_ranges(amd);
     puts("replay-memory: passed");
 }

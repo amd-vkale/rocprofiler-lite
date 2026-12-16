@@ -345,8 +345,6 @@ on_counter_complete(hsa_signal_value_t /*value*/, void* arg)
 //   - replayed dispatches get counter records only, not KERNEL_DISPATCH timing
 //     records.
 
-thread_local bool tl_replay_submission = false;
-
 uint8_t
 packet_type(const aql_packet_t& pkt)
 {
@@ -729,29 +727,30 @@ packet_writer(const void*                            pkts,
     // forward untouched unless someone wants KERNEL_DISPATCH records, counters OR
     // kernel replay.
     const auto* cc_svc       = find_active_dispatch_counting_service();
-    const auto* kr_svc       = find_kernel_replay_service();
+    const auto* configured_replay = find_kernel_replay_service();
+    const auto* kr_svc       = range_replay_active() ? nullptr : configured_replay;
     auto window = std::unique_lock<std::mutex>{replay_submission_mutex(), std::defer_lock};
-    if(kr_svc != nullptr)
+    if(configured_replay != nullptr)
     {
-        if(tl_replay_submission)
+        if(replay_submission_active())
         {
             fprintf(stderr, "[engine] kernel-replay: callback submitted nested GPU work; aborting\n");
             std::abort();
         }
-        window.lock();
+        if(!range_replay_active()) window.lock();
     }
     struct submission_guard_t
     {
         bool enabled;
         explicit submission_guard_t(bool value) : enabled{value}
         {
-            if(enabled) tl_replay_submission = true;
+            if(enabled) replay_submission_active() = true;
         }
         ~submission_guard_t()
         {
-            if(enabled) tl_replay_submission = false;
+            if(enabled) replay_submission_active() = false;
         }
-    } submission_guard{kr_svc != nullptr};
+    } submission_guard{configured_replay != nullptr};
     const bool  want_records = kernel_dispatch_wants_tracing();
     if((!want_records && cc_svc == nullptr && kr_svc == nullptr) ||
        saved_hsa_signal_create == nullptr)
@@ -806,6 +805,7 @@ packet_writer(const void*                            pkts,
         const auto dispatch_id = (reserved_dispatch_id != 0)
                                      ? reserved_dispatch_id
                                      : g_dispatch_counter.fetch_add(1) + 1;
+        range_replay_note_dispatch();
 
         // --- Step 7b counter-collection hook -----------------------------------
         // Ask the tool which counter config to collect for THIS dispatch, resolve
@@ -978,12 +978,12 @@ hsa_queue_create_wrapper(hsa_agent_t        agent,
     auto window = std::unique_lock<std::mutex>{replay_submission_mutex(), std::defer_lock};
     if(find_kernel_replay_service() != nullptr)
     {
-        if(tl_replay_submission)
+        if(replay_submission_active())
         {
             fprintf(stderr, "[engine] kernel-replay: callback created a queue; aborting\n");
             std::abort();
         }
-        window.lock();
+        if(!range_replay_active()) window.lock();
     }
     // Fast path: if nobody wants kernel-dispatch records OR counters, hand back a
     // plain queue with zero interception overhead. Tools start their context in
@@ -1014,12 +1014,12 @@ hsa_amd_queue_create_wrapper(hsa_agent_t agent, hsa_amd_queue_create_desc_t* des
     auto window = std::unique_lock<std::mutex>{replay_submission_mutex(), std::defer_lock};
     if(find_kernel_replay_service() != nullptr)
     {
-        if(tl_replay_submission)
+        if(replay_submission_active())
         {
             fprintf(stderr, "[engine] kernel-replay: callback created a queue; aborting\n");
             std::abort();
         }
-        window.lock();
+        if(!range_replay_active()) window.lock();
     }
 
     auto first_error = HSA_STATUS_SUCCESS;

@@ -7,13 +7,15 @@ target_sources(rocprofiler-sdk-engine PRIVATE registration.cpp context.cpp
                                               hip_trace.cpp hsa_trace.cpp
                                               kernel_dispatch.cpp counters.cpp
                                               counter_pmc.cpp buffer.cpp
-                                              kernel_replay.cpp)
+                                              kernel_replay.cpp range_replay.cpp)
 
 target_compile_features(rocprofiler-sdk-engine PRIVATE cxx_std_17)
 
 # Consume the real rocprofiler-sdk public headers: source tree (most headers) +
 # build tree (generated version.h). ROCm headers (hsa/, hsakmt/) are pulled in
 # transitively by agent.h via rocprofiler.h.
+target_include_directories(
+    rocprofiler-sdk-engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../../include)
 target_include_directories(
     rocprofiler-sdk-engine SYSTEM
     PRIVATE ${ROCPROFILER_SDK_ROOT}/source/include
